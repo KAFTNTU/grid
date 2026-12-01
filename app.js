@@ -1647,8 +1647,19 @@
           ctx.stroke();
           ctx.setLineDash([]);
         }
+        const pointRadius = active ? baseR * 1.65 : baseR;
+        const glowRadius = pointRadius * 1.2;
+        const glowColor = done ? '78,210,138' : '244,200,74';
+        const glow = ctx.createRadialGradient(p.x, p.y, pointRadius * 0.76, p.x, p.y, glowRadius);
+        glow.addColorStop(0, `rgba(${glowColor},0)`);
+        glow.addColorStop(0.55, `rgba(${glowColor},0.16)`);
+        glow.addColorStop(1, `rgba(${glowColor},0)`);
         ctx.beginPath();
-        ctx.arc(p.x, p.y, active ? baseR * 1.65 : baseR, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, glowRadius, 0, Math.PI * 2);
+        ctx.fillStyle = glow;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, pointRadius, 0, Math.PI * 2);
         ctx.fillStyle = done ? '#4ed28a' : '#f4c84a';
         ctx.fill();
         if (active) {

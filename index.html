@@ -7,14 +7,15 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Навігатор тахеометра</title>
   <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="stylesheet" href="styles.css?v=33" />
+  <link rel="stylesheet" href="styles.css?v=49" />
   <script src="https://docs.opencv.org/4.x/opencv.js" async></script>
   <script src="leica.js" defer></script>
   <script src="project-store.js?v=33" defer></script>
-  <script src="app.js?v=35" defer></script>
+  <script src="page-scrollbar.js?v=47" defer></script>
+  <script src="app.js?v=36" defer></script>
 </head>
 <body>
-  <main class="shell app-grid">
+  <main id="appContent" class="shell app-grid">
     <div class="card quick-controls">
       <button id="startCameraBtn" class="btn primary" type="button">Увімкнути камеру</button>
       <button id="serialConnect" class="btn ghost">Підключити COM</button>
@@ -217,5 +218,8 @@
     <p id="projectFilesEmpty" class="project-empty" hidden>У проєкті ще немає файлів.</p>
   </dialog>
   <div id="toast" class="toast hidden"></div>
+  <div id="pageScrollbar" class="page-scrollbar" role="scrollbar" aria-label="Прокручування сторінки" aria-controls="appContent" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+    <div id="pageScrollbarThumb" class="page-scrollbar-thumb"></div>
+  </div>
 </body>
 </html>
