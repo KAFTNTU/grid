@@ -111,7 +111,7 @@
     const find = names => headers.findIndex(h => names.includes(h));
     let ei = find(['e', 'east', 'em', 'x', 'xm', 'coordx', 'xem']);
     let ni = find(['n', 'north', 'nm', 'y', 'ym', 'coordy', 'ynm']);
-    let hi = find(['h', 'height', 'hm', 'z', 'zm', 'coordz']);
+    let hi = find(['h', 'height', 'hm', 'z', 'zm', 'coordz', 'zhm']);
     if (!hasHeader) [ei, ni, hi] = [1, 2, 3];
     if (ei < 0 || ni < 0 || hi < 0) [ei, ni, hi] = [first.length - 3, first.length - 2, first.length - 1];
     return lines.slice(hasHeader ? 1 : 0).map((line, index) => {
@@ -122,6 +122,9 @@
 
   function reconstructCoordinates(rows, mode) {
     const coordinateRows = rows.filter(p => [p.e, p.nCoord, p.h].every(Number.isFinite));
+    if (mode === 'coordinates' && coordinateRows.length) {
+      return coordinateRows.map((p, index) => ({ ...p, n: index + 1, point: p.point || String(index + 1) }));
+    }
     const hasCoordinateData = coordinateRows.some(p => Math.abs(p.e) + Math.abs(p.nCoord) + Math.abs(p.h) > 1e-12);
     const useCoordinates = mode !== 'polar' && hasCoordinateData;
     const polarRows = rows.filter(p => [p.hz, p.v, p.sd].every(Number.isFinite));
@@ -154,7 +157,7 @@
     for (let col = 0; col < n; col++) {
       let pivot = col;
       for (let row = col + 1; row < n; row++) if (Math.abs(a[row][col]) > Math.abs(a[pivot][col])) pivot = row;
-      if (Math.abs(a[pivot][col]) < 1e-12) a[pivot][col] += 1e-9;
+      if (Math.abs(a[pivot][col]) < 1e-12) throw new Error('Точки не визначають поверхню. Розподіліть вимірювання по ширині й висоті антени.');
       [a[col], a[pivot]] = [a[pivot], a[col]];
       const divisor = a[col][col] || 1e-12;
       for (let j = col; j <= n; j++) a[col][j] /= divisor;
@@ -181,6 +184,65 @@
   }
   function design(u, v) { return [u * u, u * v, v * v, u, v, 1]; }
   function predict(coeff, u, v) { return dot(design(u, v), coeff); }
+
+  function unit(v) {
+    const length = Math.hypot(...v);
+    return v.map(x => x / length);
+  }
+
+  function cross(a, b) {
+    return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  }
+
+  function fitAntenna(points) {
+    const xyz = points.map(p => [p.e, p.nCoord, p.h]);
+    const center = [0, 1, 2].map(i => mean(xyz.map(p => p[i])));
+    const centered = xyz.map(p => p.map((x, i) => x - center[i]));
+    const covariance = center.map((_, i) => center.map((_, j) =>
+      mean(centered.map(p => p[i] * p[j]))));
+    const scale = covariance.reduce((sum, row, i) => sum + row[i], 0);
+    if (!(scale > 0)) throw new Error('Потрібні різні точки по всій поверхні антени.');
+    const shifted = covariance.map((row, i) => row.map((x, j) => x / scale + (i === j ? 1e-6 : 0)));
+    const axes = [[1,0,0], [0,1,0], [0,0,1]];
+    const candidates = axes.map(seed => {
+      let axis = seed;
+      for (let k = 0; k < 64; k++) axis = unit(solveLinear(shifted, axis));
+      return axis;
+    });
+    const variance = axis => dot(axis, covariance.map(row => dot(row, axis)));
+    let normal = candidates.reduce((a, b) => variance(a) <= variance(b) ? a : b);
+    const dominant = normal.reduce((i, x, j) => Math.abs(x) > Math.abs(normal[i]) ? j : i, 0);
+    if (normal[dominant] < 0) normal = normal.map(x => -x);
+    const reference = Math.abs(normal[2]) < 0.95 ? axes[2] : axes[1];
+    const horizontal = unit(cross(reference, normal));
+    const vertical = cross(normal, horizontal);
+    const local = centered.map((p, i) => ({
+      ...points[i], xyz: xyz[i], e: dot(p, horizontal), nCoord: dot(p, vertical), h: dot(p, normal)
+    }));
+    return fitSurface(local);
+  }
+
+  function normalDistance(coeff, u, v, z, sx, sy) {
+    let x = u, y = v;
+    const cost = (a, b) => ((a-u)*sx)**2 + ((b-v)*sy)**2 + (predict(coeff,a,b)-z)**2;
+    for (let i = 0; i < 80; i++) {
+      const error = predict(coeff,x,y)-z;
+      const fx = (2*coeff[0]*x+coeff[1]*y+coeff[3])/sx;
+      const fy = (coeff[1]*x+2*coeff[2]*y+coeff[4])/sy;
+      const gx = (x-u)*sx+error*fx, gy = (y-v)*sy+error*fy;
+      const denom = 1+fx*fx+fy*fy;
+      const dx = (gx-fx*(fx*gx+fy*gy)/denom)/sx;
+      const dy = (gy-fy*(fx*gx+fy*gy)/denom)/sy;
+      if (Math.hypot(dx*sx,dy*sy) < 1e-10) break;
+      const before = cost(x,y);
+      let step = 1;
+      while (step > 1e-8 && cost(x-step*dx,y-step*dy) >= before) step *= 0.5;
+      if (step <= 1e-8) break;
+      x -= step*dx;
+      y -= step*dy;
+    }
+    return Math.sign(z-predict(coeff,x,y))*Math.sqrt(cost(x,y));
+  }
 
   function fitSurface(points) {
     const xs = points.map(p => p.e), ys = points.map(p => p.nCoord), zs = points.map(p => p.h);
@@ -211,8 +273,9 @@
       }
     }
     const predictedLocal = z.map((_, i) => predict(coeff, u[i], v[i]));
-    const residuals = z.map((value, i) => value - predictedLocal[i]);
-    if (!robustScale) {
+    const residuals = z.map((value, i) => normalDistance(coeff, u[i], v[i], value, sx, sy));
+    const axialSse = z.reduce((sum, value, i) => sum + (value-predictedLocal[i])**2, 0);
+    {
       const center = median(residuals);
       robustScale = Math.max(1.4826 * median(residuals.map(r => Math.abs(r - center))), Math.sqrt(mean(residuals.map(r => r * r))), 1e-9);
     }
@@ -220,9 +283,9 @@
     const outlierLimit = sigma * robustScale;
     const outliers = residuals.map(r => Math.abs(r) > outlierLimit);
     const sse = residuals.reduce((sum, r) => sum + r * r, 0);
-    const rmse = Math.sqrt(sse / Math.max(1, points.length - 6));
+    const rmse = Math.sqrt(sse / points.length);
     const zMean = mean(z), sst = z.reduce((sum, value) => sum + (value - zMean) ** 2, 0);
-    const r2 = sst > 1e-20 ? 1 - sse / sst : 1;
+    const r2 = sst > 1e-20 ? 1 - axialSse / sst : 1;
     const adjustedR2 = points.length > 6 ? 1 - (1 - r2) * (points.length - 1) / (points.length - 6) : NaN;
     return {
       points: points.map((p, i) => ({ ...p, predicted: cz + predictedLocal[i], residual: residuals[i], weight: weights[i], outlier: outliers[i] })),
@@ -286,11 +349,11 @@
       'Лінійний least-squares poly22 у локальних координатах:',
       'z = ' + fmt(c[0], 8) + '·u² ' + sign(c[1]) + fmt(Math.abs(c[1]), 8) + '·u·v ' + sign(c[2]) + fmt(Math.abs(c[2]), 8) + '·v²',
       '    ' + sign(c[3]) + fmt(Math.abs(c[3]), 8) + '·u ' + sign(c[4]) + fmt(Math.abs(c[4]), 8) + '·v ' + sign(c[5]) + fmt(Math.abs(c[5]), 8) + ' м',
-      'Центр: E/X ' + fmt(result.cx) + ' м; N/Y ' + fmt(result.cy) + ' м; H/Z ' + fmt(result.cz) + ' м',
+      'Локальний центр: u ' + fmt(result.cx) + ' м; v ' + fmt(result.cy) + ' м; w ' + fmt(result.cz) + ' м',
       'Номінал антени: ' + result.nominal.width + '×' + result.nominal.height + '×' + result.nominal.depth + ' мм',
-      'SSE: ' + fmt(result.sse, 8) + ' м² | RMSE: ' + fmtMm(result.rmse * 1000) + ' | R²: ' + fmt(result.r2, 6) + ' | adjusted R²: ' + fmt(result.adjustedR2, 6),
+      'SSE по нормалі: ' + fmt(result.sse, 8) + ' м² | RMSE: ' + fmtMm(result.rmse * 1000) + ' | R²: ' + fmt(result.r2, 6) + ' | adjusted R²: ' + fmt(result.adjustedR2, 6),
       'Робастний масштаб: ' + fmtMm(result.robustScale * 1000) + ' | поріг викиду: ' + fmtMm(result.outlierLimit * 1000),
-      'Залишок = виміряне H/Z − значення поверхні. Червоні рядки перевищують поріг.'
+      'Відхилення — знакова відстань до найближчої точки моделі. Знак задано вздовж локальної осі w.'
     ].join('\n');
     els.body.innerHTML = result.points.map(p => '<tr class=\"' + (p.outlier ? 'outlier' : '') + '\"><td>' + escapeHtml(p.point) + '</td><td>' + fmt(p.e) + '</td><td>' + fmt(p.nCoord) + '</td><td>' + fmt(p.h) + '</td><td>' + fmt(p.predicted) + '</td><td>' + fmt(p.residual * 1000, 2) + '</td><td>' + (p.outlier ? 'аномалія' : 'у фіті') + '</td></tr>').join('');
     els.csv.disabled = false; els.matlab.disabled = false;
@@ -306,7 +369,7 @@
       x: all.map(p => (p.e - centerX) * 1000), y: all.map(p => (p.nCoord - centerY) * 1000), z: all.map(p => (p.h - centerZ) * 1000),
       text: all.map(p => p.point + (p.outlier ? ' · аномалія' : '')),
       customdata: all.map(p => [p.e, p.nCoord, p.h, p.predicted, p.residual * 1000]),
-      hovertemplate: '<b>%{text}</b><br>E/X: %{customdata[0]:.5f} м<br>N/Y: %{customdata[1]:.5f} м<br>H/Z: %{customdata[2]:.5f} м<br>Модель: %{customdata[3]:.5f} м<br>Залишок: %{customdata[4]:.2f} мм<extra></extra>',
+      hovertemplate: '<b>%{text}</b><br>u: %{customdata[0]:.5f} м<br>v: %{customdata[1]:.5f} м<br>w: %{customdata[2]:.5f} м<br>Модель: %{customdata[3]:.5f} м<br>Залишок: %{customdata[4]:.2f} мм<extra></extra>',
       marker: { size: 4.5, color: all.map(p => p.residual * 1000), colorscale: 'RdBu', reversescale: true, colorbar: { title: 'мм' }, line: { color: '#fff', width: .4 } }
     };
     const surfaceTrace = {
@@ -318,10 +381,13 @@
       type: 'surface', name: 'Номінальна форма', x: result.nominal.x, y: result.nominal.y, z: result.nominal.z,
       opacity: .18, showscale: false, colorscale: [[0, '#f0a44b'], [1, '#ffd18b']], hoverinfo: 'skip'
     };
-    Plotly.react(els.plot3d, [surfaceTrace, nominalTrace, pointTrace], {
+    const traces = state.sourceName === 'grid_master'
+      ? [surfaceTrace, pointTrace]
+      : [surfaceTrace, nominalTrace, pointTrace];
+    Plotly.react(els.plot3d, traces, {
       margin: { l: 0, r: 0, t: 8, b: 0 }, paper_bgcolor: 'transparent', plot_bgcolor: 'transparent', showlegend: true,
       legend: { font: { color: '#dce8f3' } },
-      scene: { aspectmode: 'data', xaxis: { title: 'E / X, мм', color: '#aebdca' }, yaxis: { title: 'N / Y, мм', color: '#aebdca' }, zaxis: { title: 'H / Z, мм', color: '#aebdca' }, bgcolor: 'rgba(0,0,0,0)', camera: { eye: { x: 1.5, y: 1.5, z: 1.2 } } }
+      scene: { aspectmode: 'data', xaxis: { title: 'u, мм', color: '#aebdca' }, yaxis: { title: 'v, мм', color: '#aebdca' }, zaxis: { title: 'w, мм', color: '#aebdca' }, bgcolor: 'rgba(0,0,0,0)', camera: { eye: { x: 1.5, y: 1.5, z: 1.2 } } }
     }, { responsive: true, displaylogo: false });
     Plotly.react(els.residualPlot, [{
       type: 'bar', name: 'Залишок', x: all.map(p => p.point), y: all.map(p => p.residual * 1000),
@@ -343,15 +409,20 @@
     }
     return lines.join('\n');
   }
+  const fromProject = new URLSearchParams(location.search).get('source') === 'measurements';
+  const projects = window.GridProjects;
+  const projectId = fromProject ? sessionStorage.getItem('grid_master_surface_project') : null;
+
   function download(name, content, type) {
     const blob = new Blob([content], { type: type || 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob), a = document.createElement('a');
-    a.href = url; a.download = name; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const project = projectId ? projects.get(projectId) : null;
+    void projects.exportFile(project, name, blob).catch(() => {
+      setStatus('Файл завантажено, але копію в проєкті зберегти не вдалося.', 'error');
+    });
   }
   function csvExport() {
-    const headers = ['point', 'E_m', 'N_m', 'H_m', 'model_H_m', 'residual_mm', 'weight', 'outlier'];
-    const rows = state.result.points.map(p => [p.point, p.e, p.nCoord, p.h, p.predicted, p.residual * 1000, p.weight, p.outlier]);
+    const headers = ['point', 'E_m', 'N_m', 'H_m', 'u_m', 'v_m', 'w_m', 'model_w_m', 'normal_deviation_mm', 'weight', 'outlier'];
+    const rows = state.result.points.map(p => [p.point, ...p.xyz, p.e, p.nCoord, p.h, p.predicted, p.residual * 1000, p.weight, p.outlier]);
     const quote = value => '\"' + String(value).replaceAll('\"', '\"\"') + '\"';
     download(state.sourceName + '_surface_fit.csv', '\uFEFF' + [headers, ...rows].map(row => row.map(quote).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
   }
@@ -359,14 +430,14 @@
     const code = '% MATLAB-style reproduction of the browser fit\n' +
       '% Model: z = a*u^2 + b*u*v + c*v^2 + d*u + e*v + f\n' +
       'data = readtable(\'' + state.sourceName + '_surface_fit.csv\');\n' +
-      'x = data.E_m; y = data.N_m; z = data.H_m;\n' +
+      'x = data.u_m; y = data.v_m; z = data.w_m;\n' +
       'cx = mean(x); cy = mean(y); cz = mean(z);\n' +
       'sx = max((max(x)-min(x))/2, eps); sy = max((max(y)-min(y))/2, eps);\n' +
       'u = (x-cx)/sx; v = (y-cy)/sy;\n' +
       'A = [u.^2, u.*v, v.^2, u, v, ones(size(u))];\n' +
       'coef = A\\z; zfit = A*coef; residual = z-zfit;\n' +
-      'SSE = sum(residual.^2); RMSE = sqrt(SSE/(height(data)-6));\n' +
-      'R2 = 1-SSE/sum((z-mean(z)).^2);\n' +
+      'SSE = sum((data.normal_deviation_mm/1000).^2); RMSE = sqrt(mean(data.normal_deviation_mm.^2))/1000;\n' +
+      'R2 = 1-sum(residual.^2)/sum((z-mean(z)).^2);\n' +
       'fprintf(\"SSE = %.8g m^2\\nRMSE = %.4f mm\\nR2 = %.6f\\n\",SSE,RMSE*1000,R2);\n';
     download(state.sourceName + '_surface_fit.m', code);
   }
@@ -375,11 +446,17 @@
       state.source = els.source.value;
       if (!state.source.trim()) throw new Error('Спочатку встав або відкрий файл.');
       state.points = parseSource(state.source);
-      state.result = fitSurface(state.points);
+      state.result = fitAntenna(state.points);
       state.sourceName = (state.sourceName || 'points').replace(/\.[^.]+$/, '').replace(/[^\p{L}\p{N}_-]+/gu, '_');
       setStatus(state.points.length + ' точок розібрано', 'ok');
       renderResult(state.result);
     } catch (error) {
+      state.result = null;
+      els.body.replaceChildren();
+      if (window.Plotly) {
+        Plotly.purge(els.plot3d);
+        Plotly.purge(els.residualPlot);
+      }
       setStatus(error.message || 'Помилка розрахунку', 'error');
       setModelStatus('Немає моделі', 'error');
       els.parsed.textContent = '—'; els.used.textContent = '—'; els.rmse.textContent = '—'; els.max.textContent = '—'; els.r2.textContent = '—';
@@ -400,4 +477,15 @@
   [els.mode, els.robust, els.sigma].forEach(input => input.addEventListener('change', () => { if (els.source.value.trim()) calculate(); }));
   els.csv.addEventListener('click', csvExport);
   els.matlab.addEventListener('click', matlabExport);
+
+  if (fromProject) {
+    const input = sessionStorage.getItem('grid_master_surface_input');
+    if (input) {
+      state.sourceName = 'grid_master';
+      els.mode.value = 'coordinates';
+      els.robust.value = 'ordinary';
+      els.source.value = input;
+      calculate();
+    }
+  }
 })();

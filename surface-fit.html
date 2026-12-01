@@ -7,9 +7,11 @@
   <title>Аналіз поверхні антени</title>
   <link rel="stylesheet" href="surface-fit.css" />
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-  <script src="surface-fit.js" defer></script>
+  <script src="project-store.js?v=33" defer></script>
+  <script src="surface-fit.js?v=33" defer></script>
 </head>
 <body>
+  <nav style="padding:12px"><a href="./">← До вимірювань</a></nav>
   <main class="page">
     <header class="topbar">
       <div>
@@ -116,7 +118,7 @@
       <pre id="modelText" class="model-text">Завантаж дані, щоб побачити результат.</pre>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>N</th><th>E / X, м</th><th>N / Y, м</th><th>H / Z, м</th><th>Модель, м</th><th>Залишок, мм</th><th>Статус</th></tr></thead>
+          <thead><tr><th>N</th><th>u, м</th><th>v, м</th><th>w, м</th><th>Модель, м</th><th>Відхилення по нормалі, мм</th><th>Статус</th></tr></thead>
           <tbody id="resultBody"><tr><td colspan="7" class="empty">Тут з’являться точки після розрахунку.</td></tr></tbody>
         </table>
       </div>

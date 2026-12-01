@@ -7,12 +7,26 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Навігатор тахеометра</title>
   <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=33" />
   <script src="https://docs.opencv.org/4.x/opencv.js" async></script>
-  <script src="app.js" defer></script>
+  <script src="leica.js" defer></script>
+  <script src="project-store.js?v=33" defer></script>
+  <script src="app.js?v=35" defer></script>
 </head>
 <body>
   <main class="shell app-grid">
+    <div class="card quick-controls">
+      <button id="startCameraBtn" class="btn primary" type="button">Увімкнути камеру</button>
+      <button id="serialConnect" class="btn ghost">Підключити COM</button>
+      <button id="serialDisconnect" class="btn ghost" disabled>Відключити COM</button>
+      <fieldset class="auto-modes-group">
+        <label>Інтервал, с <input id="intervalSeconds" required type="number" min="1" max="3600" step="1" value="3" /></label>
+        <button id="intervalToggle" class="btn ghost" disabled>Автовимір</button>
+      </fieldset>
+      <button id="autoCaptureToggle" class="btn ghost" type="button" aria-pressed="false">Автовимір точки</button>
+      <span id="serialStatus" class="pill warn" role="status">Не підключено</span>
+      <span id="intervalStatus" role="status"></span>
+    </div>
     <section class="camera-card card panel-strong">
       <div class="camera-frame" id="cameraFrame">
         <div class="camera-tools" aria-label="Керування фігурою">
@@ -34,10 +48,18 @@
         <canvas id="overlay"></canvas>
         <div id="cameraPlaceholder" class="camera-placeholder">
           <strong>Камера вимкнена</strong>
-          <span>Натисніть «Увімкнути камеру»</span>
         </div>
       </div>
+      <details class="camera-settings"><summary>Налаштування камери й сітки</summary>
       <div class="camera-options" aria-label="Налаштування камери">
+        <label class="lock-chip">
+          <input id="mirrorCameraInput" type="checkbox" />
+          <span>Дзеркалити камеру</span>
+        </label>
+        <label class="lock-chip">
+          <input id="showLinesInput" type="checkbox" checked />
+          <span>Показувати лінії сітки</span>
+        </label>
         <label class="lock-chip color-chip" title="Запам’ятати колір антени при фіксації">
           <input id="antennaColorInput" type="checkbox" />
           <span>Колір антени</span>
@@ -46,15 +68,12 @@
           <input id="showLabelsInput" type="checkbox" />
           <span>Номери точок</span>
         </label>
-        <label class="lock-chip auto-chip" title="Автоматично зарахувати точку після 2 секунд лазера на ній">
-          <input id="autoCaptureInput" type="checkbox" checked />
-          <span>Автозапис лазера</span>
-        </label>
         <label class="lock-chip clip-chip" title="Видаляти точки поза контуром круга або еліпса">
           <input id="clipGridInput" type="checkbox" />
           <span>Обрізати по контуру</span>
         </label>
       </div>
+      </details>
       <canvas id="analysisCanvas" class="hidden"></canvas>
 
       <div class="stats-row hero-stats">
@@ -72,11 +91,14 @@
         </div>
       </div>
 
-      <div class="primary-actions">
-        <button id="startCameraBtn" class="btn primary">Увімкнути камеру</button>
-        <button id="stopCameraBtn" class="btn ghost" disabled>Вимкнути</button>
-      </div>
     </section>
+
+    <div class="card project-bar" aria-label="Керування проєктами">
+      <label for="activeProject">Проєкт</label>
+      <select id="activeProject"></select>
+      <button id="newProject" class="btn primary" type="button" aria-haspopup="dialog">Новий проєкт</button>
+      <button id="manageFiles" class="btn ghost" type="button" aria-haspopup="dialog">Файли</button>
+    </div>
 
     <section class="card panel controls-panel">
       <div class="grid-two compact-gap grid-size-settings">
@@ -95,18 +117,13 @@
           <input id="antennaHeightMm" type="number" min="1" step="any" placeholder="введи розмір" inputmode="decimal" />
         </label>
       </div>
-      <div class="inline-note" id="gridPitchInfo" aria-live="polite">Вкажи ширину та висоту антени в мм. Для круга введи однаковий діаметр X і Y.</div>
-      <p class="help">Крок рахується за габаритами й кількістю рядків/колонок; для еліптичної сітки це орієнтир, бо відстань між точками змінюється по поверхні.</p>
-      <div class="grid-two compact-gap toggle-grid">
-        <label class="toggle-card">
-          <span>Показувати лінії сітки</span>
-          <input id="showLinesInput" type="checkbox" checked />
-        </label>
-      </div>
+      <div class="inline-note" id="gridPitchInfo" aria-live="polite"></div>
 
     </section>
 
     <section class="card panel laser-panel" aria-label="Налаштування лазера">
+      <div class="laser-settings">
+      <div class="laser-controls">
       <select id="laserMode" aria-label="Колір лазера">
         <option value="red" selected>Червоний</option>
         <option value="bright">Білий</option>
@@ -119,11 +136,39 @@
       <label class="capture-radius-control">
         <span>Зона захоплення точки <output id="captureRadiusValue">2.5×</output></span>
         <input id="captureRadiusInput" type="range" min="0.75" max="5" step="0.25" value="2.5" aria-label="Радіус захоплення лазера навколо точки" />
-        <small>Зона діє завжди; галочка лише показує кільця. Радіус — від розміру маркера.</small>
         <span class="capture-radius-toggle"><input id="showCaptureRadiusInput" type="checkbox" /><span>Показати зону захоплення на сітці</span></span>
       </label>
+      </div></div>
     </section>
 
+    <section class="card panel serial-panel" aria-label="Підключення Leica">
+      <div class="serial-heading"><h2>Leica TPS802 · COM</h2></div>
+      <details><summary>Налаштування COM і вимірювань</summary>
+      <label>Режим роботи<select id="stationMode"><option value="leica">Виміри</option><option value="local">Локальні позначки (без приладу)</option></select></label>
+      <div class="grid-two compact-gap serial-settings">
+        <label>Швидкість (baud)<select id="serialBaud"><option>2400</option><option>4800</option><option selected>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
+        <label>Біти даних<select id="serialBits"><option>7</option><option selected>8</option></select></label>
+        <label>Парність<select id="serialParity"><option value="none">None</option><option value="even">Even</option><option value="odd">Odd</option></select></label>
+        <label>Стоп-біти<select id="serialStop"><option selected>1</option><option>2</option></select></label>
+        <label>Кінець рядка<select id="serialEnding"><option value="crlf">CR/LF</option><option value="cr">CR</option></select></label>
+        <label>Керування потоком<select id="serialFlow"><option value="none">None</option><option value="hardware">RTS/CTS</option></select></label>
+      </div>
+      <div>
+        <label>GSI-команда вимірювання<input id="serialCommand" value="GET/M/WI21/WI22/WI31/WI81/WI82/WI83" spellcheck="false" /></label>
+        <div class="grid-two compact-gap"><label>Підтвердження наведення, с<input id="autoDwell" type="number" min="0.2" max="10" step="0.1" value="0.25" /></label><label>Мін. відстань між XYZ, мм<input id="duplicateMm" type="number" min="0" max="100" step="0.1" value="1" /></label></div>
+      </div>
+        <div class="serial-actions"><button id="serialTest" class="btn ghost" disabled>Тест XYZ (без запису)</button><button id="laserBackground" class="btn ghost">Запам’ятати фон без лазера</button></div>
+      </details>
+      <div id="autoSafety" class="inline-note" role="status"></div>
+      <div class="serial-actions"><button id="remoteMeasure" class="btn primary" disabled>Зняти точку сітки</button></div>
+      <div id="lastXYZ" class="inline-note">XYZ: —</div>
+      <details><summary>Монітор COM (TX / RX)</summary><pre id="serialLog" class="serial-log" aria-label="Журнал обміну"></pre><button id="clearSerialLog" class="btn ghost">Очистити журнал</button></details>
+      <div class="serial-heading"><h2>Вимірювання</h2><span id="xyzCount" class="pill">0</span></div>
+      <div class="serial-actions"><button id="fitMeasuredSurface" class="btn primary" disabled>Поверхня 3D</button><button id="exportXYZ" class="btn ghost">Експорт XYZ CSV</button><button id="exportGSI" class="btn ghost">Експорт GSI</button><button id="clearXYZ" class="btn ghost">Нова серія / очистити</button></div>
+      <div class="serial-actions data-view-tabs"><button id="showXYZData" class="btn primary" type="button" aria-pressed="true">Наші координати XYZ</button><button id="showRawGSI" class="btn ghost" type="button" aria-pressed="false">Оригінал Leica GSI</button></div>
+      <div id="xyzTableWrap" class="serial-table-wrap"><table class="serial-table"><thead><tr><th>Точка</th><th>X / E, м</th><th>Y / N, м</th><th>Z / H, м</th><th>Час</th><th></th></tr></thead><tbody id="xyzRows"></tbody></table></div>
+      <div id="rawTableWrap" class="serial-table-wrap hidden"><table class="serial-table"><thead><tr><th>Точка</th><th>Час</th><th>Сирий рядок від Leica</th></tr></thead><tbody id="rawRows"></tbody></table></div>
+    </section>
   </main>
 
   <div class="confirm-dock">
@@ -134,6 +179,43 @@
     <button id="confirmPointBtn" class="btn confirm" disabled>Точку знято</button>
   </div>
 
+  <dialog id="newProjectDialog" class="project-dialog" aria-labelledby="newProjectTitle">
+    <form id="newProjectForm">
+      <h2 id="newProjectTitle">Новий проєкт</h2>
+      <label>Назва <input id="newProjectName" required maxlength="100" autofocus /></label>
+      <label>Автор <input id="newProjectAuthor" required maxlength="100" /></label>
+      <p id="newProjectStatus" class="project-status" role="status"></p>
+      <div class="project-actions">
+        <button id="cancelNewProject" class="btn ghost" type="button">Скасувати</button>
+        <button class="btn primary" type="submit">Створити</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="projectFilesDialog" class="project-dialog project-files-dialog" aria-labelledby="projectFilesTitle">
+    <div class="project-dialog-heading">
+      <h2 id="projectFilesTitle">Файли проєкту</h2>
+      <form method="dialog"><button class="btn ghost" type="submit">Закрити</button></form>
+    </div>
+    <form id="projectDetailsForm" class="project-details">
+      <label>Назва <input id="projectName" required maxlength="100" /></label>
+      <label>Автор <input id="projectAuthor" maxlength="100" /></label>
+      <p class="project-created">Створено <time id="projectCreated"></time></p>
+      <button class="btn ghost" type="submit">Зберегти</button>
+    </form>
+    <div class="project-files-heading">
+      <h3>Список файлів</h3>
+      <button id="addProjectFiles" class="btn ghost" type="button">Додати файли</button>
+      <input id="projectFileInput" type="file" multiple hidden />
+    </div>
+    <p id="projectFilesStatus" class="project-status" role="status"></p>
+    <div id="projectFileTable" class="project-file-table" hidden>
+      <table>
+        <thead><tr><th>Файл</th><th>Дата й час</th><th>Автор</th><th>Розмір</th><th><span class="sr-only">Дії</span></th></tr></thead>
+        <tbody id="projectFileRows"></tbody>
+      </table>
+    </div>
+    <p id="projectFilesEmpty" class="project-empty" hidden>У проєкті ще немає файлів.</p>
+  </dialog>
   <div id="toast" class="toast hidden"></div>
 </body>
 </html>

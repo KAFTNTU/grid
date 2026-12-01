@@ -2,17 +2,18 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
+  const projects = window.GridProjects;
   const els = {
     video: $('video'), overlay: $('overlay'), analysisCanvas: $('analysisCanvas'), cameraFrame: $('cameraFrame'),
     cameraPlaceholder: $('cameraPlaceholder'),
-    startCameraBtn: $('startCameraBtn'), stopCameraBtn: $('stopCameraBtn'), currentPoint: $('currentPoint'), dockPoint: $('dockPoint'),
+    startCameraBtn: $('startCameraBtn'), currentPoint: $('currentPoint'), dockPoint: $('dockPoint'),
     laserStatus: $('laserStatus'), rowsInput: $('rowsInput'), colsInput: $('colsInput'),
     antennaWidthMm: $('antennaWidthMm'), antennaHeightMm: $('antennaHeightMm'), gridPitchInfo: $('gridPitchInfo'),
     addFigureBtn: $('addFigureBtn'), shapeMenu: $('shapeMenu'), rectShapeBtn: $('rectShapeBtn'), circleShapeBtn: $('circleShapeBtn'), ellipseShapeBtn: $('ellipseShapeBtn'), figureLockInput: $('figureLockInput'), fullscreenBtn: $('fullscreenBtn'), antennaColorInput: $('antennaColorInput'),
     laserMode: $('laserMode'), laserThreshold: $('laserThreshold'), thresholdValue: $('thresholdValue'),
     captureRadiusInput: $('captureRadiusInput'), captureRadiusValue: $('captureRadiusValue'), showCaptureRadiusInput: $('showCaptureRadiusInput'),
     confirmPointBtn: $('confirmPointBtn'), gridCount: $('gridCount'), progressText: $('progressText'),
-    showLinesInput: $('showLinesInput'), showLabelsInput: $('showLabelsInput'), autoCaptureInput: $('autoCaptureInput'), clipGridInput: $('clipGridInput'), toast: $('toast'),
+    showLinesInput: $('showLinesInput'), showLabelsInput: $('showLabelsInput'), autoCaptureToggle: $('autoCaptureToggle'), clipGridInput: $('clipGridInput'), toast: $('toast'),
   };
 
   const ctx = els.overlay.getContext('2d');
@@ -20,12 +21,13 @@
 
   const state = {
     stream: null,
+    mirrorCamera: loadJSON('tn_mirror_camera', false) === true,
     running: false,
-    shape: localStorage.getItem('tn_shape') || 'circle',
+    shape: 'circle',
     showLines: loadJSON('tn_show_lines', true),
     showLabels: loadJSON('tn_show_labels_v2', false),
-    autoCapture: loadJSON('tn_auto_capture_v1', true),
-    clipGridToShape: loadJSON('tn_clip_grid_v1', false),
+    autoCapture: false,
+    clipGridToShape: false,
     captureRadiusScale: loadJSON('tn_capture_radius_scale_v1', 2.5),
     showCaptureRadius: loadJSON('tn_show_capture_radius_v1', false),
     calibration: [],
@@ -42,7 +44,7 @@
     laserCandidateSeenAt: 0,
     lastAutoCaptureAt: 0,
     laser: null,
-    done: new Set(loadJSON('tn_done', [])),
+    done: new Set(),
     lastAnalysisAt: 0,
     lastTrackAt: 0,
     lastContourAt: 0,
@@ -55,6 +57,236 @@
     kalman: null
   };
   let lastGridSizeKey = '';
+  // Leica acquisition: fail closed; a visual hit alone is never a measured XYZ.
+  const station = { tested:false, busy:false, armed:false, bg:null, epoch:0, request:null, reason:'', lastFrame:-1, lastFrameAt:0, dwell:null, lastSpot:null, mustMove:false, dataView:'xyz', records:[], logs:[] };
+  const stationIsLeica=()=> $('stationMode').value==='leica';
+  const gridKey=()=> [state.shape,getGridSize().rows,getGridSize().cols,Number(state.clipGridToShape),els.antennaWidthMm.value,els.antennaHeightMm.value].join('|');
+  const recordsHere=()=>station.records.filter(r=>r.grid===gridKey());
+  const visibleRecords=()=>station.records.filter(r=>r.source==='interval'||r.grid===gridKey());
+  const interval = { active: false, timer: null, generation: 0, period: 3000 };
+  const isDone=id=>{if(!stationIsLeica())return state.done.has(id);const key=gridKey();return station.records.some(r=>r.grid===key&&r.id===id);};
+  const dwellMs=()=>1000*Math.max(0.2,Math.min(10,Number($('autoDwell').value)||0.25));
+  const endmark=()=> $('serialEnding').value==='cr'?'\r':'\r\n';
+  function stationLog(type,msg){station.logs.push(`${new Date().toLocaleTimeString()} [${type}] ${msg}`);station.logs=station.logs.slice(-120);$('serialLog').textContent=station.logs.join('\n');$('serialLog').scrollTop=$('serialLog').scrollHeight;}
+  const serial=new Leica.SerialLink(stationLog, status=>{stopInterval();station.tested=false;disarm('Підключення змінено. Потрібен тест XYZ.'); if(status==='fault')station.reason='Помилка COM. Перепідключіть порт.'; renderStation();});
+  function disarm(reason,dropBg=false){station.armed=false;station.epoch++;station.dwell=null;station.lastSpot=null;station.mustMove=false;if(dropBg)station.bg=null;if(station.request)station.request.valid=false;state.autoCapture=false;clearLaserCandidate();if(reason)station.reason=reason;}
+  function invalidateGeometry(){disarm('',true);renderStation();}
+  function autoReady(){return stationIsLeica()&&serial.ready&&station.tested&&state.running&&state.calibrated&&state.figureLocked&&station.bg&&els.laserMode.value==='red'&&!document.hidden;}
+  function renderStation(){
+    const leica=stationIsLeica(),connected=!!serial.port, status=$('serialStatus');status.textContent=serial.fault?'Помилка COM':serial.ready?(station.tested?'COM · XYZ перевірено':'COM підключено'):'Не підключено';status.className='pill '+(serial.fault?'error':serial.ready&&station.tested?'success':'warn');
+    $('serialConnect').disabled=connected||serial.opening||!leica;$('serialDisconnect').disabled=!connected;$('serialTest').disabled=!serial.ready||station.busy||!leica;$('remoteMeasure').disabled=!leica||!serial.ready||!station.tested||station.busy||!state.active||!state.laser||isDone(state.active.id);$('laserBackground').disabled=station.busy||!state.running||!state.figureLocked;
+    for(const id of ['serialBaud','serialBits','serialParity','serialStop','serialEnding','serialFlow'])$(id).disabled=connected||serial.opening;
+    $('stationMode').disabled=station.busy||interval.active;
+    $('serialCommand').disabled=station.busy||interval.active;
+    $('clearXYZ').disabled=station.busy||interval.active;
+    $('serialTest').disabled||=interval.active;
+    $('remoteMeasure').disabled||=interval.active;
+    els.autoCaptureToggle.disabled=interval.active||(stationIsLeica()&&!serial.ready);
+    els.autoCaptureToggle.textContent=state.autoCapture?'Стоп · автовимір точки':'Автовимір точки';
+    els.autoCaptureToggle.setAttribute('aria-pressed',String(state.autoCapture));
+    els.autoCaptureToggle.classList.toggle('active',state.autoCapture);
+    $('autoSafety').textContent=station.busy?'Вимірювання…':station.reason;
+    const count = visibleRecords().length;
+    $('activeProject').disabled = station.busy || interval.active;
+    $('newProject').disabled = $('activeProject').disabled;
+    $('exportXYZ').disabled = count === 0;
+    $('exportGSI').disabled = count === 0;
+    $('fitMeasuredSurface').disabled = count < 6;
+    renderInterval();
+  }
+  function renderRecords(){
+    const list=visibleRecords();
+    $('xyzCount').textContent=String(list.length);
+    $('xyzRows').replaceChildren();
+    $('rawRows').replaceChildren();
+    for(const r of list.slice().reverse()){
+      const tr=document.createElement('tr');
+      for(const v of [r.id,r.x.toFixed(4),r.y.toFixed(4),r.z.toFixed(4),new Date(r.time).toLocaleTimeString()]){
+        const td=document.createElement('td');td.textContent=v;tr.append(td);
+      }
+      const actionCell=document.createElement('td'),removeButton=document.createElement('button');
+      removeButton.textContent='↺';removeButton.title='Видалити вимірювання для повторного знімання';
+      removeButton.addEventListener('click',()=>{
+        if(station.busy||interval.active||!confirm(`Видалити ${r.id} для повторного вимірювання?`))return;
+        disarm('Запис видалено. Увімкніть авто повторно.');
+        station.records=station.records.filter(value=>value!==r);persistRecords();renderRecords();updateUI();
+      });
+      actionCell.append(removeButton);tr.append(actionCell);$('xyzRows').append(tr);
+
+      const rawTr=document.createElement('tr');
+      for(const value of [r.id,new Date(r.time).toLocaleTimeString(),r.raw||'—']){
+        const td=document.createElement('td');td.textContent=value;
+        if(value===r.raw){td.className='gsi-raw-cell';}
+        rawTr.append(td);
+      }
+      $('rawRows').append(rawTr);
+    }
+    const showRaw=station.dataView==='gsi';
+    $('xyzTableWrap').classList.toggle('hidden',showRaw);
+    $('rawTableWrap').classList.toggle('hidden',!showRaw);
+    $('showXYZData').setAttribute('aria-pressed',String(!showRaw));
+    $('showRawGSI').setAttribute('aria-pressed',String(showRaw));
+    $('showXYZData').classList.toggle('primary',!showRaw);
+    $('showXYZData').classList.toggle('ghost',showRaw);
+    $('showRawGSI').classList.toggle('primary',showRaw);
+    $('showRawGSI').classList.toggle('ghost',!showRaw);
+    renderStation();
+  }
+  function persistRecords(){localStorage.setItem(projects.key('tn_leica_records_v1'),JSON.stringify(station.records));}
+  function setXYZ(r,label){$('lastXYZ').textContent=`${label}: E ${r.x.toFixed(4)} · N ${r.y.toFixed(4)} · H ${r.z.toFixed(4)} м`;}
+  async function testStation(){if(interval.active||station.busy||!serial.ready)return;disarm('Тест без запису');station.tested=false;station.busy=true;renderStation();try{const r=await serial.measure($('serialCommand').value.trim(),endmark());station.tested=true;setXYZ(r,'Тест');station.reason='Тест XYZ успішний.';}catch(e){station.reason=e.message;stationLog('ERR',e.message);}finally{station.busy=false;renderStation();updateStatus();}}
+  function validateLive(req,laser,candidate,ts){if(!req||!req.valid)return;if(!laser||!candidate||candidate.id!==req.id||Math.hypot(laser.x-req.x,laser.y-req.y)>req.tolerance||Math.hypot(candidate.x-req.gx,candidate.y-req.gy)>req.tolerance){req.valid=false;station.reason='Лазер або сітка змістилися під час вимірювання.';}req.last=ts;}
+  async function measurePoint(automatic=false){
+    if(interval.active||station.busy||!serial.ready||!station.tested||!state.running||!state.figureLocked||!state.active||!state.laser||document.hidden||performance.now()-station.lastFrameAt>450||isDone(state.active.id))return false;
+    if(automatic&&!autoReady())return false;
+    const p=state.active,l=state.laser,req={id:p.id,grid:gridKey(),row:p.row,col:p.col,x:l.x,y:l.y,gx:p.x,gy:p.y,tolerance:Math.max(2,Math.min(6,p.captureRadius*.45)),valid:true,epoch:station.epoch,last:station.lastFrameAt};
+    station.request=req;station.busy=true;station.mustMove=true;station.lastSpot={x:l.x,y:l.y,id:p.id};station.dwell=null;clearLaserCandidate();renderStation();updateStatus();
+    try{const r=await serial.measure($('serialCommand').value.trim(),endmark());
+      if(!req.valid||req.epoch!==station.epoch||req.grid!==gridKey()||!state.running||document.hidden||performance.now()-req.last>450||isDone(req.id))throw Error('XYZ отримано, але прив’язка до точки втрачена. Запис відхилено.');
+      const min=Math.max(0,Math.min(100,Number($('duplicateMm').value)||0))/1000;
+      if(min>0&&recordsHere().some(q=>Math.hypot(q.x-r.x,q.y-r.y,q.z-r.z)<min))throw Error('XYZ майже збігається з іншою точкою. Запис відхилено.');
+      const record={...r,id:req.id,grid:req.grid,row:req.row,col:req.col,time:new Date().toISOString(),pixelX:req.x,pixelY:req.y,automatic};
+      station.records.push(record);try{persistRecords();}catch(e){station.records.pop();throw Error('Не вдалося зберегти XYZ у браузері: '+e.message);}
+      setXYZ(r,req.id);station.reason=`${req.id} збережено. Наведіть лазер на інший вузол.`;toast(`${req.id}: XYZ збережено`);return true;
+    }catch(e){disarm(e.message);stationLog('ERR',e.message);toast(e.message);return false;}
+    finally{station.request=null;station.busy=false;state.lastAutoCaptureAt=performance.now();renderRecords();updateUI();}
+  }
+  function stationAuto(candidate,laser,ts){
+    validateLive(station.request,laser,candidate,ts);
+    if(station.busy)return;
+    if(!station.armed||!autoReady()){station.dwell=null;clearLaserCandidate();return;}
+    if(!candidate||!laser||isDone(candidate.id)){station.dwell=null;clearLaserCandidate();return;}
+    if(station.mustMove&&station.lastSpot){if(candidate.id===station.lastSpot.id||Math.hypot(laser.x-station.lastSpot.x,laser.y-station.lastSpot.y)<Math.max(4,candidate.captureRadius*.6))return;station.mustMove=false;}
+    const t=Math.max(2,Math.min(6,candidate.captureRadius*.45));const d=station.dwell;
+    if(!d||d.id!==candidate.id||ts-d.last>350||Math.hypot(laser.x-d.x,laser.y-d.y)>t||Math.hypot(candidate.x-d.gx,candidate.y-d.gy)>t){station.dwell={id:candidate.id,x:laser.x,y:laser.y,gx:candidate.x,gy:candidate.y,start:ts,last:ts,frames:1};state.laserCandidate=candidate;state.laserCandidateSince=ts;return;}
+    d.last=ts;d.frames++;state.laserCandidateSeenAt=ts;
+    if(ts-d.start>=dwellMs()&&d.frames>=2)void measurePoint(true);
+  }
+  function strictLaser(img){
+    if(!state.calibrated||!state.grid.length)return null;
+    const sx=img.width/els.overlay.width,sy=img.height/els.overlay.height, xs=state.grid.map(p=>p.x),ys=state.grid.map(p=>p.y),pad=Math.max(8,...state.grid.map(p=>p.captureRadius||0));
+    const result=Leica.findSpot(img,station.bg,{x0:(Math.min(...xs)-pad)*sx,x1:(Math.max(...xs)+pad)*sx,y0:(Math.min(...ys)-pad)*sy,y1:(Math.max(...ys)+pad)*sy},+els.laserThreshold.value,els.laserMode.value);
+    station.reason=station.armed?`Авто: ${result.reason}`:station.reason;
+    if(!result.spot)return null;const p=analysisToVideo(result.spot);return {...p,nx:p.x/els.overlay.width,ny:p.y/els.overlay.height};
+  }
+  function renderInterval() {
+    const button = $('intervalToggle');
+    button.disabled = !interval.active && (!stationIsLeica() || !serial.ready || station.busy || state.autoCapture);
+    button.textContent = interval.active ? 'Стоп · автовимір' : 'Автовимір';
+    button.setAttribute('aria-pressed', String(interval.active));
+    $('intervalSeconds').disabled = interval.active;
+  }
+
+  function stopInterval(message = '') {
+    clearTimeout(interval.timer);
+    interval.active = false;
+    interval.generation++;
+    $('intervalStatus').textContent = message;
+  }
+
+  function toggleInterval() {
+    if (interval.active) {
+      stopInterval();
+    } else {
+      if (!serial.ready || station.busy || document.hidden || !stationIsLeica()) return;
+      const seconds = $('intervalSeconds');
+      if (!seconds.reportValidity()) return;
+      disarm('');
+      interval.active = true;
+      interval.period = seconds.valueAsNumber * 1000;
+      const generation = ++interval.generation;
+      $('intervalStatus').textContent = `Перший запит через ${seconds.value} с`;
+      interval.timer = setTimeout(() => void measureInterval(generation), interval.period);
+    }
+    renderStation();
+    updateStatus();
+  }
+
+  async function measureInterval(generation) {
+    if (!interval.active || generation !== interval.generation) return;
+    const started = performance.now();
+    station.busy = true;
+    $('intervalStatus').textContent = 'Вимірювання…';
+    renderStation();
+    updateStatus();
+    try {
+      const result = await serial.measure($('serialCommand').value.trim(), endmark());
+      if (!interval.active || generation !== interval.generation || document.hidden) return;
+      const id = 'COM-' + (station.records.reduce((max, row) =>
+        row.source === 'interval' ? Math.max(max, Number(row.id.slice(4)) || 0) : max, 0) + 1);
+      const record = { ...result, id, time: new Date().toISOString(), source: 'interval' };
+      station.records.push(record);
+      try { persistRecords(); }
+      catch (error) {
+        station.records.pop();
+        throw error;
+      }
+      setXYZ(result, id);
+      $('intervalStatus').textContent = `${id} збережено`;
+    } catch (error) {
+      if (generation === interval.generation || serial.fault) stopInterval(error.message);
+      stationLog('ERR', error.message);
+    } finally {
+      station.busy = false;
+      renderRecords();
+      updateStatus();
+      if (interval.active && generation === interval.generation) {
+        const delay = Math.max(0, interval.period - (performance.now() - started));
+        interval.timer = setTimeout(() => void measureInterval(generation), delay);
+      }
+    }
+  }
+
+  function initStation(){
+    disarm('');
+    $('intervalToggle').addEventListener('click', toggleInterval);
+    $('serialConnect').addEventListener('click',async()=>{if(!navigator.serial){station.reason='Web Serial недоступний. Відкрийте Chrome/Edge на ПК через HTTPS або localhost.';renderStation();return;}try{const promise=serial.connect({baudRate:+$('serialBaud').value,dataBits:+$('serialBits').value,stopBits:+$('serialStop').value,parity:$('serialParity').value,flowControl:$('serialFlow').value});renderStation();await promise;}catch(e){station.reason=e.message;stationLog('ERR',e.message);}finally{renderStation();}});
+    $('serialDisconnect').addEventListener('click',()=>{stopInterval();disarm('Порт відключено.');void serial.close();});
+    $('serialTest').addEventListener('click',testStation);
+    $('showXYZData').addEventListener('click',()=>{station.dataView='xyz';renderRecords();});
+    $('showRawGSI').addEventListener('click',()=>{station.dataView='gsi';renderRecords();});
+    $('remoteMeasure').addEventListener('click',()=>void measurePoint(false));
+    $('laserBackground').addEventListener('click',()=>{if(!state.running||!state.figureLocked||station.busy)return;const img=captureAnalysisFrame();if(!img)return;disarm('Фон збережено. Увімкніть лазер та автознімання.');station.bg=img;renderStation();toast('Фон без лазера збережено');});
+    $('stationMode').addEventListener('change',()=>{stopInterval();disarm('Режим змінено. Автознімання вимкнено.');renderRecords();updateUI();});
+    for(const id of ['laserMode','laserThreshold','captureRadiusInput','autoDwell','duplicateMm','serialCommand'])$(id).addEventListener('change',()=>{if(id==='serialCommand')station.tested=false;disarm('Налаштування змінено. Перевірте та увімкніть авто повторно.');renderStation();});
+    $('clearSerialLog').addEventListener('click',()=>{station.logs=[];$('serialLog').textContent='';});
+    $('fitMeasuredSurface').addEventListener('click', () => {
+      const points = visibleRecords();
+      if (points.length < 6) return;
+      const csv = ['point,x,y,z', ...points.map(p => [p.id, p.x, p.y, p.z].join(','))].join('\n');
+      sessionStorage.setItem('grid_master_surface_input', csv);
+      sessionStorage.setItem('grid_master_surface_project', projects.active().id);
+      location.assign('./surface-fit.html?source=measurements');
+    });
+    $('exportXYZ').addEventListener('click', () => {
+      const headers = ['point', 'row', 'col', 'X_E_m', 'Y_N_m', 'Z_H_m', 'slope_m', 'leica_id', 'timestamp', 'mode', 'raw_gsi'];
+      const records = visibleRecords().map(r => [
+        r.id, r.row, r.col, r.x, r.y, r.z, r.slope, r.ptId, r.time,
+        r.source === 'interval' ? 'interval' : r.automatic ? 'auto' : 'remote', r.raw
+      ]);
+      // Eight decimal places preserve the finest GSI unit after conversion to meters.
+      const numberFormat = new Intl.NumberFormat('uk-UA', { useGrouping: false, maximumFractionDigits: 8 });
+      const cell = value => {
+        if (value == null) return '';
+        if (Number.isFinite(value)) return numberFormat.format(value);
+        return '"' + String(value).replaceAll('"', '""') + '"';
+      };
+      const csv = [headers, ...records].map(row => row.map(cell).join(';')).join('\r\n');
+      const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' });
+      exportProjectFile('grid-master-xyz', '.csv', blob);
+    });
+    $('exportGSI').addEventListener('click',()=>{
+      const lines=visibleRecords().map(r=>r.raw).filter(line=>typeof line==='string'&&line.length);
+      if(!lines.length){toast('Немає збережених сирих рядків GSI');return;}
+      const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/plain;charset=utf-8' });
+      exportProjectFile('grid-master-original-gsi', '.txt', blob);
+    });
+    $('clearXYZ').addEventListener('click',()=>{if(station.busy||interval.active||!confirm('Очистити показані вимірювання XYZ? Спочатку експортуйте CSV.'))return;disarm('Нова серія. Перевірте налаштування й увімкніть авто.');station.records=station.records.filter(r=>r.source!=='interval'&&r.grid!==gridKey());persistRecords();renderRecords();updateUI();});
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){stopInterval();disarm('Вкладка прихована. Авто вимкнено.');renderStation();}});
+    navigator.serial?.addEventListener('disconnect',e=>{if(e.target===serial.port){disarm('Прилад від’єднано.');void serial.close();}});
+    renderRecords();
+  }
+
 
   function loadJSON(key, fallback) {
     try {
@@ -65,21 +297,246 @@
     }
   }
 
+  function exportProjectFile(prefix, suffix, blob) {
+    const project = projects.active();
+    const name = project.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[ .]+$/, '') || 'project';
+    const date = new Date().toISOString().slice(0, 10);
+    void projects.exportFile(project, [prefix, name, date].join('-') + suffix, blob)
+      .catch(() => toast('Файл завантажено, але копію в проєкті зберегти не вдалося.'));
+  }
+
+  function renderProjectChoices() {
+    const select = $('activeProject');
+    select.replaceChildren(...projects.list().map(project => new Option(project.name, project.id)));
+    select.value = projects.active().id;
+  }
+
+  function loadProject() {
+    const records = loadJSON(projects.key('tn_leica_records_v1'), []);
+    const done = loadJSON(projects.key('tn_done'), []);
+    station.records = Array.isArray(records) ? records : [];
+    state.done = new Set(Array.isArray(done) ? done : []);
+    state.shape = localStorage.getItem(projects.key('tn_shape')) || 'circle';
+    state.clipGridToShape = loadJSON(projects.key('tn_clip_grid_v1'), false) === true;
+    els.clipGridInput.checked = state.clipGridToShape;
+    els.antennaWidthMm.value = localStorage.getItem(projects.key('tn_antenna_width_mm')) || '';
+    els.antennaHeightMm.value = localStorage.getItem(projects.key('tn_antenna_height_mm')) || '';
+
+    // Older versions didn't save the grid size. Recover it from matching measurements.
+    const geometry = [Number(state.clipGridToShape), els.antennaWidthMm.value, els.antennaHeightMm.value].join('|');
+    const legacyGrid = station.records.findLast(record => {
+      const [shape, , , ...dimensions] = (record.grid || '').split('|');
+      return shape === state.shape && dimensions.join('|') === geometry;
+    })?.grid.split('|');
+    const savedSize = loadJSON(projects.key('tn_grid_size_v1'), null);
+    els.rowsInput.value = savedSize?.rows ?? legacyGrid?.[1] ?? 8;
+    els.colsInput.value = savedSize?.cols ?? legacyGrid?.[2] ?? 8;
+    const { rows, cols } = getGridSize();
+    lastGridSizeKey = rows + 'x' + cols;
+
+    renderShape();
+    stopInterval();
+    station.reason = '';
+    station.lastFrame = -1;
+    station.lastFrameAt = 0;
+    state.laser = null;
+    state.pointerEdit = null;
+    els.antennaColorInput.checked = false;
+    resetCalibration(false, false);
+    if (state.running && restoreCalibration()) captureAnchorTemplates();
+
+    const last = visibleRecords().at(-1);
+    if (last) setXYZ(last, last.id);
+    else $('lastXYZ').textContent = 'XYZ: —';
+    updateGridPitchInfo();
+    renderRecords();
+    updateUI();
+  }
+
+  function initProjects() {
+    const newDialog = $('newProjectDialog');
+    const filesDialog = $('projectFilesDialog');
+    const filesStatus = $('projectFilesStatus');
+    const fileInput = $('projectFileInput');
+    const dateTime = new Intl.DateTimeFormat('uk-UA', { dateStyle: 'short', timeStyle: 'medium' });
+    const fileSize = new Intl.NumberFormat('uk-UA', { maximumFractionDigits: 1 });
+    let fileLoad = 0;
+
+    const timeElement = value => {
+      const time = document.createElement('time');
+      time.dateTime = value;
+      time.textContent = dateTime.format(new Date(value));
+      return time;
+    };
+
+    async function renderFiles() {
+      const request = ++fileLoad;
+      const project = projects.active();
+      const table = $('projectFileTable');
+      const empty = $('projectFilesEmpty');
+      try {
+        const files = await projects.files(project.id);
+        if (request !== fileLoad || !filesDialog.open) return;
+        $('projectFileRows').replaceChildren(...files.map(file => {
+          const row = document.createElement('tr');
+          const name = document.createElement('button');
+          name.type = 'button';
+          name.className = 'file-download';
+          name.textContent = file.name;
+          name.title = 'Завантажити ' + file.name;
+          name.addEventListener('click', () => projects.download(file.name, file.blob));
+
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'btn ghost file-remove';
+          remove.textContent = 'Видалити';
+          remove.setAttribute('aria-label', 'Видалити ' + file.name);
+          remove.addEventListener('click', async () => {
+            if (!confirm('Видалити з проєкту файл «' + file.name + '»?')) return;
+            remove.disabled = true;
+            try {
+              await projects.removeFile(file.id);
+              if (projects.active().id !== project.id || !filesDialog.open) return;
+              filesStatus.textContent = '';
+              await renderFiles();
+            } catch {
+              if (projects.active().id === project.id && filesDialog.open) {
+                filesStatus.textContent = 'Не вдалося видалити файл.';
+              }
+              remove.disabled = false;
+            }
+          });
+
+          const bytes = file.blob.size;
+          const size = bytes >= 1024 ** 2 ? fileSize.format(bytes / 1024 ** 2) + ' МБ'
+            : bytes >= 1024 ? fileSize.format(bytes / 1024) + ' КБ' : bytes + ' Б';
+          for (const value of [name, timeElement(file.createdAt), file.author || '—', size, remove]) {
+            row.insertCell().append(value);
+          }
+          return row;
+        }));
+        table.hidden = !files.length;
+        empty.hidden = !!files.length;
+      } catch {
+        if (request === fileLoad && filesDialog.open) filesStatus.textContent = 'Не вдалося відкрити список файлів.';
+      }
+    }
+
+    $('activeProject').addEventListener('change', event => {
+      if (station.busy || interval.active) {
+        renderProjectChoices();
+        return;
+      }
+      try { projects.select(event.target.value); }
+      catch (error) {
+        renderProjectChoices();
+        toast(error.message);
+        return;
+      }
+      loadProject();
+    });
+
+    $('newProject').addEventListener('click', () => {
+      $('newProjectForm').reset();
+      $('newProjectStatus').textContent = '';
+      $('newProjectAuthor').value = projects.active().author;
+      newDialog.showModal();
+    });
+    $('cancelNewProject').addEventListener('click', () => newDialog.close());
+    $('newProjectForm').addEventListener('submit', event => {
+      event.preventDefault();
+      const status = $('newProjectStatus');
+      const name = $('newProjectName').value.trim();
+      const author = $('newProjectAuthor').value.trim();
+      if (!name || !author) {
+        status.textContent = 'Вкажи назву й автора.';
+        return;
+      }
+      if (station.busy || interval.active) {
+        status.textContent = 'Спочатку зупини вимірювання.';
+        return;
+      }
+      try { projects.create(name, author); }
+      catch {
+        status.textContent = 'Не вдалося створити проєкт у браузері.';
+        return;
+      }
+      renderProjectChoices();
+      loadProject();
+      newDialog.close();
+    });
+
+    $('manageFiles').addEventListener('click', () => {
+      const project = projects.active();
+      $('projectFilesTitle').textContent = 'Файли проєкту «' + project.name + '»';
+      $('projectName').value = project.name;
+      $('projectAuthor').value = project.author;
+      const created = $('projectCreated');
+      created.dateTime = project.createdAt;
+      created.textContent = dateTime.format(new Date(project.createdAt));
+      filesStatus.textContent = '';
+      $('projectFileTable').hidden = true;
+      $('projectFilesEmpty').hidden = true;
+      filesDialog.showModal();
+      void renderFiles();
+    });
+    filesDialog.addEventListener('close', () => { fileLoad++; });
+
+    $('projectDetailsForm').addEventListener('submit', event => {
+      event.preventDefault();
+      const name = $('projectName').value.trim();
+      const author = $('projectAuthor').value.trim();
+      if (!name) {
+        filesStatus.textContent = 'Вкажи назву проєкту.';
+        return;
+      }
+      try {
+        projects.update(projects.active().id, name, author);
+        renderProjectChoices();
+        $('projectFilesTitle').textContent = 'Файли проєкту «' + name + '»';
+        filesStatus.textContent = 'Дані проєкту збережено.';
+      } catch {
+        filesStatus.textContent = 'Не вдалося зберегти дані проєкту.';
+      }
+    });
+
+    $('addProjectFiles').addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const files = [...fileInput.files].map(blob => ({ name: blob.name, blob }));
+      fileInput.value = '';
+      if (!files.length) return;
+      const project = projects.active();
+      try {
+        await projects.addFiles(project, files);
+        if (projects.active().id !== project.id || !filesDialog.open) return;
+        filesStatus.textContent = '';
+        await renderFiles();
+      } catch {
+        if (projects.active().id === project.id && filesDialog.open) {
+          filesStatus.textContent = 'Не вдалося додати файли. Перевір вільне місце у браузері.';
+        }
+      }
+    });
+
+    renderProjectChoices();
+  }
+
   function saveState() {
-    localStorage.setItem('tn_done', JSON.stringify([...state.done]));
-    localStorage.setItem('tn_shape', state.shape);
+    localStorage.setItem(projects.key('tn_done'), JSON.stringify([...state.done]));
+    localStorage.setItem(projects.key('tn_shape'), state.shape);
+    localStorage.setItem(projects.key('tn_grid_size_v1'), JSON.stringify(getGridSize()));
     localStorage.setItem('tn_show_lines', JSON.stringify(state.showLines));
     localStorage.setItem('tn_show_labels_v2', JSON.stringify(state.showLabels));
     localStorage.setItem('tn_auto_capture_v1', JSON.stringify(state.autoCapture));
-    localStorage.setItem('tn_clip_grid_v1', JSON.stringify(state.clipGridToShape));
-    localStorage.setItem('tn_antenna_width_mm', els.antennaWidthMm.value);
-    localStorage.setItem('tn_antenna_height_mm', els.antennaHeightMm.value);
+    localStorage.setItem(projects.key('tn_clip_grid_v1'), JSON.stringify(state.clipGridToShape));
+    localStorage.setItem(projects.key('tn_antenna_width_mm'), els.antennaWidthMm.value);
+    localStorage.setItem(projects.key('tn_antenna_height_mm'), els.antennaHeightMm.value);
   }
 
   function saveCalibration() {
     if (!state.figureLocked || state.anchors.length !== 4 || !els.overlay.width || !els.overlay.height) return;
     const p = shapeParams(state.anchors);
-    localStorage.setItem('tn_calibration', JSON.stringify({
+    localStorage.setItem(projects.key('tn_calibration'), JSON.stringify({
       shape: state.shape,
       params: {
         cx: p.cx / els.overlay.width,
@@ -93,11 +550,11 @@
   }
 
   function clearSavedCalibration() {
-    localStorage.removeItem('tn_calibration');
+    localStorage.removeItem(projects.key('tn_calibration'));
   }
 
   function restoreCalibration() {
-    const saved = loadJSON('tn_calibration', null);
+    const saved = loadJSON(projects.key('tn_calibration'), null);
     if (!saved || saved.shape !== state.shape || !saved.params || !els.overlay.width || !els.overlay.height) return false;
     const p = {
       cx: saved.params.cx * els.overlay.width,
@@ -126,16 +583,21 @@
     state.toastTimer = setTimeout(() => els.toast.classList.add('hidden'), 2300);
   }
 
+  function renderShape() {
+    els.rectShapeBtn.classList.toggle('active', state.shape === 'rect');
+    els.circleShapeBtn.classList.toggle('active', state.shape === 'circle');
+    els.ellipseShapeBtn.classList.toggle('active', state.shape === 'ellipse');
+  }
+
   function setShape(shape) {
     state.shape = shape;
-    els.rectShapeBtn.classList.toggle('active', shape === 'rect');
-    els.circleShapeBtn.classList.toggle('active', shape === 'circle');
-    els.ellipseShapeBtn.classList.toggle('active', shape === 'ellipse');
+    renderShape();
     resetCalibration(false);
     els.shapeMenu.classList.add('hidden');
     els.addFigureBtn.setAttribute('aria-expanded', 'false');
     saveState();
     updateGridPitchInfo();
+    renderRecords();
   }
 
   function cameraErrorMessage(err) {
@@ -188,6 +650,7 @@
     }
     try {
       state.stream = await requestCameraStream();
+      state.stream.getVideoTracks().forEach(t=>t.addEventListener('ended',()=>{if(state.running)stopCamera();}));
       els.video.srcObject = state.stream;
       await els.video.play();
       await new Promise((resolve, reject) => {
@@ -207,11 +670,11 @@
       els.cameraPlaceholder.classList.add('hidden');
       els.addFigureBtn.disabled = false;
       els.figureLockInput.disabled = !state.figure;
-      els.startCameraBtn.disabled = true;
-      els.stopCameraBtn.disabled = false;
+      els.startCameraBtn.textContent = 'Вимкнути камеру';
       state.running = true;
       if (restoreCalibration()) captureAnchorTemplates();
       updateUI();
+      renderStation();
       requestAnimationFrame(loop);
     } catch (err) {
       if (state.stream) state.stream.getTracks().forEach(t => t.stop());
@@ -222,13 +685,14 @@
   }
 
   function stopCamera() {
+    invalidateGeometry();
     state.running = false;
+    station.lastFrame=-1;station.lastFrameAt=0;
     releaseCvTracking();
     if (state.stream) state.stream.getTracks().forEach(t => t.stop());
     state.stream = null;
     els.video.srcObject = null;
-    els.startCameraBtn.disabled = false;
-    els.stopCameraBtn.disabled = true;
+    els.startCameraBtn.textContent = 'Увімкнути камеру';
     els.cameraPlaceholder.classList.remove('hidden');
     els.cameraFrame.classList.remove('live');
     els.figureLockInput.disabled = !state.figure;
@@ -243,13 +707,15 @@
     state.activeSeenAt = 0;
     clearLaserCandidate();
     updateStatus();
+    renderStation();
     draw();
   }
 
   function canvasPointFromEvent(ev) {
     const r = els.overlay.getBoundingClientRect();
+    const fractionX = (ev.clientX - r.left) / r.width;
     return {
-      x: (ev.clientX - r.left) * els.overlay.width / r.width,
+      x: (state.mirrorCamera ? 1 - fractionX : fractionX) * els.overlay.width,
       y: (ev.clientY - r.top) * els.overlay.height / r.height
     };
   }
@@ -296,6 +762,7 @@
   }
 
   function lockFigure(locked) {
+    invalidateGeometry();
     if (locked) {
       if (!state.running) {
         els.figureLockInput.checked = false;
@@ -337,7 +804,8 @@
     }
   }
 
-  function resetCalibration(showToast = true) {
+  function resetCalibration(showToast = true, clearSaved = true) {
+    invalidateGeometry();
     releaseCvTracking();
     state.calibration = [];
     state.anchors = [];
@@ -351,7 +819,7 @@
     state.activeSeenAt = 0;
     clearLaserCandidate();
     state.antennaColor = null;
-    clearSavedCalibration();
+    if (clearSaved) clearSavedCalibration();
     if (els.figureLockInput) els.figureLockInput.checked = false;
     ensureFigure();
     if (els.figureLockInput) els.figureLockInput.disabled = !state.figure;
@@ -367,6 +835,7 @@
   }
 
   function handleGridSizeChange() {
+    invalidateGeometry();
     const { rows, cols } = getGridSize();
     const nextKey = `${rows}x${cols}`;
     if (nextKey !== lastGridSizeKey) {
@@ -381,6 +850,7 @@
     }
     rebuildGrid();
     updateGridPitchInfo();
+    renderRecords();
   }
 
   function updateGridPitchInfo() {
@@ -388,7 +858,7 @@
     const height = Number.parseFloat(els.antennaHeightMm.value);
     const { rows, cols } = getGridSize();
     if (!(width > 0) || !(height > 0)) {
-      els.gridPitchInfo.textContent = 'Вкажи ширину та висоту антени в мм. Для круга введи однаковий діаметр X і Y.';
+      els.gridPitchInfo.textContent = '';
       return;
     }
     const pitchX = width / (cols - 1);
@@ -1093,6 +1563,7 @@
   }
 
   function confirmActive({ automatic = false } = {}) {
+    if(stationIsLeica()){void measurePoint(automatic);return false;}
     if (!state.active || !state.laser) {
       if (!automatic) toast('Немає активної точки.');
       return false;
@@ -1165,7 +1636,7 @@
 
       const baseR = Math.max(4, Math.min(w, h) / 180);
       for (const p of displayGrid) {
-        const done = state.done.has(p.id);
+        const done = isDone(p.id);
         const active = state.active?.id === p.id;
         if (state.showCaptureRadius) {
           ctx.beginPath();
@@ -1425,12 +1896,20 @@
   }
 
   function label(text, x, y, color) {
+    ctx.save();
+    if (state.mirrorCamera) {
+      ctx.translate(x, y);
+      ctx.scale(-1, 1);
+      x = 0;
+      y = 0;
+    }
     ctx.font = `${Math.max(12, els.overlay.width / 95)}px system-ui,sans-serif`;
     ctx.lineWidth = 3;
     ctx.strokeStyle = 'rgba(0,0,0,.85)';
     ctx.strokeText(text, x, y);
     ctx.fillStyle = color;
     ctx.fillText(text, x, y);
+    ctx.restore();
   }
 
   function updateStatus() {
@@ -1442,16 +1921,16 @@
       els.laserStatus.textContent = !readyToDetect ? 'Зафіксуй фігуру' : state.laser ? 'Лазер знайдено' : 'Лазер не знайдено';
       els.laserStatus.className = 'pill ' + (state.laser ? 'success' : 'warn');
     }
-    els.confirmPointBtn.disabled = !active || !state.laser || state.done.has(active.id);
-    const waiting = state.autoCapture && state.laserCandidate?.id === active?.id;
-    const remaining = waiting ? Math.max(0, 2 - (performance.now() - state.laserCandidateSince) / 1000) : 0;
-    els.confirmPointBtn.textContent = active && state.done.has(active.id)
+    els.confirmPointBtn.disabled = !active || !state.laser || isDone(active.id) || (stationIsLeica() && (!serial.ready || !station.tested || (station.busy || interval.active)));
+    const waiting = !!(state.autoCapture && active && state.laserCandidate?.id === active.id);
+    const remaining = waiting ? Math.max(0, (stationIsLeica()?dwellMs()/1000:2) - (performance.now() - state.laserCandidateSince) / 1000) : 0;
+    els.confirmPointBtn.textContent = active && isDone(active.id)
       ? 'Уже знято'
-      : waiting ? `Автофіксація ${remaining.toFixed(1)} с` : 'Точку знято';
+      : waiting ? `Автофіксація ${remaining.toFixed(1)} с` : stationIsLeica() ? (station.busy?'Вимірювання…':'Зняти XYZ') : 'Точку знято';
   }
 
   function updateUI() {
-    const doneCount = state.grid.reduce((count, point) => count + Number(state.done.has(point.id)), 0);
+    const doneCount = state.grid.reduce((count, point) => count + Number(isDone(point.id)), 0);
     const totalCount = state.grid.length || getExpectedGridCount();
     if (els.gridCount) els.gridCount.textContent = `${totalCount} точок`;
     if (els.progressText) els.progressText.textContent = `${doneCount} / ${totalCount}`;
@@ -1463,8 +1942,10 @@
     if (!state.running) return;
     if (ts - state.lastAnalysisAt > 110) {
       state.lastAnalysisAt = ts;
-      const img = captureAnalysisFrame();
+      const fresh = els.video.currentTime !== station.lastFrame;
+      const img = fresh ? captureAnalysisFrame() : null;
       if (img) {
+        station.lastFrame=els.video.currentTime; station.lastFrameAt=ts;
         if (ts - state.lastTrackAt > 360) {
           state.lastTrackAt = ts;
           trackAnchors(img);
@@ -1473,20 +1954,22 @@
           state.lastContourAt = ts;
           refineContourWithOpenCv(img);
         }
-        const detectedLaser = detectLaser(img);
+        const detectedLaser = stationIsLeica() ? strictLaser(img) : detectLaser(img);
         if (detectedLaser) {
           state.laser = detectedLaser;
-          const candidate = nearestGridPoint(detectedLaser);
+          const candidate = stationIsLeica() ? Leica.matchPoint(detectedLaser,state.grid) : nearestGridPoint(detectedLaser);
           if (candidate) {
             state.active = candidate;
             state.activeSeenAt = ts;
-            autoCaptureCandidate(candidate, ts);
+            if(stationIsLeica())stationAuto(candidate,detectedLaser,ts);else autoCaptureCandidate(candidate, ts);
           } else {
+            if(stationIsLeica())stationAuto(null,detectedLaser,ts);
             clearLaserCandidate();
             state.active = null;
             state.activeSeenAt = 0;
           }
         } else {
+          if(stationIsLeica())stationAuto(null,null,ts);
           state.laser = null;
           if (state.laserCandidate && ts - state.laserCandidateSeenAt > 300) {
             clearLaserCandidate();
@@ -1495,9 +1978,10 @@
             state.active = null;
           }
         }
+        if(stationIsLeica())renderStation();
         updateStatus();
         draw();
-      }
+      }else if(stationIsLeica()&&ts-station.lastFrameAt>450){validateLive(station.request,null,null,ts);station.dwell=null;clearLaserCandidate();state.laser=null;state.active=null;renderStation();updateStatus();draw();}
     }
     requestAnimationFrame(loop);
   }
@@ -1511,8 +1995,25 @@
   els.overlay.addEventListener('pointerup', endFigureEdit);
   els.overlay.addEventListener('pointercancel', endFigureEdit);
 
-  els.startCameraBtn.addEventListener('click', startCamera);
-  els.stopCameraBtn.addEventListener('click', stopCamera);
+  const mirrorCameraInput = $('mirrorCameraInput');
+  mirrorCameraInput.checked = state.mirrorCamera;
+  els.cameraFrame.classList.toggle('mirrored', state.mirrorCamera);
+  mirrorCameraInput.addEventListener('change', () => {
+    state.mirrorCamera = mirrorCameraInput.checked;
+    els.cameraFrame.classList.toggle('mirrored', state.mirrorCamera);
+    localStorage.setItem('tn_mirror_camera', JSON.stringify(state.mirrorCamera));
+    draw();
+  });
+
+  els.startCameraBtn.addEventListener('click', async () => {
+    if (state.running) {
+      stopCamera();
+      return;
+    }
+    els.startCameraBtn.disabled = true;
+    try { await startCamera(); }
+    finally { els.startCameraBtn.disabled = false; }
+  });
   els.fullscreenBtn?.addEventListener('click', toggleFullscreen);
   document.addEventListener('fullscreenchange', () => {
     updateFullscreenButton();
@@ -1524,6 +2025,7 @@
   els.ellipseShapeBtn.addEventListener('click', () => setShape('ellipse'));
   els.figureLockInput.addEventListener('change', () => lockFigure(els.figureLockInput.checked));
   els.antennaColorInput?.addEventListener('change', () => {
+    invalidateGeometry();
     if (state.figureLocked) {
       const frame = captureAnalysisFrame();
       state.antennaColor = els.antennaColorInput.checked && frame ? captureAntennaColor(frame) : null;
@@ -1531,13 +2033,10 @@
       updateStatus();
     }
   });
-  lastGridSizeKey = `${getGridSize().rows}x${getGridSize().cols}`;
   els.rowsInput.addEventListener('change', handleGridSizeChange);
   els.colsInput.addEventListener('change', handleGridSizeChange);
   for (const input of [els.antennaWidthMm, els.antennaHeightMm]) {
-    const key = input === els.antennaWidthMm ? 'tn_antenna_width_mm' : 'tn_antenna_height_mm';
-    input.value = localStorage.getItem(key) || '';
-    input.addEventListener('input', () => { saveState(); updateGridPitchInfo(); });
+    input.addEventListener('input', () => { invalidateGeometry(); saveState(); updateGridPitchInfo(); renderRecords(); });
   }
   els.laserThreshold.addEventListener('input', () => els.thresholdValue.textContent = els.laserThreshold.value);
   if (els.captureRadiusInput) {
@@ -1565,23 +2064,38 @@
   els.confirmPointBtn.addEventListener('click', confirmActive);
   els.showLinesInput?.addEventListener('change', () => { state.showLines = !!els.showLinesInput.checked; saveState(); draw(); });
   els.showLabelsInput?.addEventListener('change', () => { state.showLabels = !!els.showLabelsInput.checked; saveState(); draw(); });
-  els.autoCaptureInput?.addEventListener('change', () => {
-    state.autoCapture = !!els.autoCaptureInput.checked;
-    if (!state.autoCapture) clearLaserCandidate();
+  els.autoCaptureToggle.addEventListener('click', () => {
+    if(state.autoCapture){
+      disarm('Автовимір точки зупинено.');
+    }else if(stationIsLeica()){
+      if(autoReady()){
+        station.armed=true;
+        state.autoCapture=true;
+        station.reason='Наводь лазер на наступну точку.';
+      }else{
+        station.reason='Для автовиміру точок потрібні COM, тест XYZ, камера, зафіксована сітка та фон без лазера.';
+      }
+    }else{
+      state.autoCapture=true;
+    }
+    renderStation();
     saveState();
     updateStatus();
   });
   els.clipGridInput?.addEventListener('change', () => {
+    invalidateGeometry();
     state.clipGridToShape = !!els.clipGridInput.checked;
     saveState();
     rebuildGrid();
+    renderRecords();
   });
 
   els.showLinesInput.checked = !!state.showLines;
   els.showLabelsInput.checked = !!state.showLabels;
-  if (els.autoCaptureInput) els.autoCaptureInput.checked = !!state.autoCapture;
-  if (els.clipGridInput) els.clipGridInput.checked = !!state.clipGridToShape;
-  setShape(state.shape);
+  els.autoCaptureToggle.setAttribute('aria-pressed',String(state.autoCapture));
+  initProjects();
+  loadProject();
+  initStation();
   els.thresholdValue.textContent = els.laserThreshold.value;
   updateGridPitchInfo();
   updateUI();
